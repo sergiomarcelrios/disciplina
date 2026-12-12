@@ -1,0 +1,62 @@
+name: Security
+
+# Runs on every push + PR to main. Two free, no-account scanners:
+#   - gitleaks: secret detection across the full history + index
+#   - semgrep:  SAST using the upstream CI ruleset (no SaaS token required)
+#
+# The local gitleaks pre-commit hook (scripts/git-hooks/pre-commit) is the
+# first line — this workflow is belt-and-suspenders for contributions that
+# arrive without the hook installed (fresh clone, Codespaces, etc).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so `gitleaks detect` sees every commit reachable
+          # from HEAD, not just the shallow checkout default.
+          fetch-depth: 0
+
+      # Pinning to a tagged release rather than main — a breaking change
+      # in the action or a rule update can flip green → red overnight.
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          # Upstream action nudges toward a paid license for orgs; this
+          # env opts out cleanly. Private-repo usage is free without it.
+          GITLEAKS_NOTIFY_USER_LIST: ""
+
+  semgrep:
+    name: SAST (semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+
+      # `--config=auto` uses semgrep's default ruleset. No account or token
+      # needed; results print to the action log. SARIF upload to GitHub
+      # Code Scanning is skipped because Advanced Security is a paid
+      # add-on for private repos.
+      - name: Run semgrep
+        # `semgrep ci` exits non-zero by default when findings are present
+        # — no `--error` flag needed (and that flag was removed upstream).
+        run: semgrep ci --config=auto --timeout=120
+        env:
+          # Opt out of semgrep's telemetry / metrics beacon. The action
+          # still runs the full ruleset locally.
+          SEMGREP_SEND_METRICS: "off"

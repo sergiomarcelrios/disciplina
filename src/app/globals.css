@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+/*
+ * Disciplina design tokens — per docs/ARCHITECTURE.md §6 and docs/design/decisions.md D5.
+ *
+ * Colors available as both:
+ *   Tailwind utilities (`bg-bg`, `text-accent`, `border-rule`, etc.) via @theme below
+ *   CSS variables (`var(--color-bg)`, `var(--color-accent)`) for inline styles during the prototype port
+ *
+ * `rule` / `ruleLight` replace the prototype's `border` / `borderLight` to avoid
+ * collision with Tailwind's `border-*` utility prefix.
+ */
+@theme {
+  --color-bg: #0d0c0a;
+  --color-surface: #161511;
+  --color-surface2: #1e1d18;
+  --color-rule: #2a2822;
+  --color-rule-light: #3a3830;
+  --color-text: #d8d1c2;
+  --color-text-muted: #a39d8e;
+  --color-text-faint: #6f6b60;
+  --color-accent: #f5efde;
+  --color-accent-muted: #b8b09c;
+  --color-danger: #a85a3c;
+
+  /* Fonts wired via next/font in layout.tsx. Fraunces for prose, Inter for small
+     mono-labels only. */
+  --font-serif: var(--font-fraunces), Georgia, serif;
+  --font-sans: var(--font-inter), system-ui, sans-serif;
+}
+
+html,
+body {
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-serif);
+  min-height: 100vh;
+}
+
+/*
+ * Prose utility — editorial-grade serif body text. Uses Fraunces `ss01` stylistic
+ * set and a small negative letter-spacing. Apply to any block containing prose.
+ */
+.serif {
+  font-family: var(--font-serif);
+  font-feature-settings: "ss01";
+  letter-spacing: -0.01em;
+}
+
+/*
+ * Mono-label utility — small uppercase Inter labels. Used for section headers,
+ * metadata, button labels, status indicators. Never wraps prose in this.
+ */
+.mono-label {
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}

@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    # Placeholder env vars so `src/lib/env.ts` passes validation at
+    # `next build` time. CI does not run against a real DB / API.
+    env:
+      SKIP_ENV_VALIDATION: "1"
+      DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci?schema=public"
+      NEXTAUTH_SECRET: "ci-ci-ci-ci-ci-ci-ci-ci-ci-ci-ci-ci"
+      NEXTAUTH_URL: "http://localhost:3000"
+      RESEND_API_KEY: "ci-placeholder"
+      EMAIL_FROM: "CI <ci@localhost>"
+      ANTHROPIC_API_KEY: "ci-placeholder"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - name: Install deps
+        run: pnpm install --frozen-lockfile
+
+      # Prisma 7 generates the client to src/generated/prisma, which is gitignored.
+      # CI clones a tree without it; generate before typecheck so the imported
+      # types resolve.
+      - name: Generate Prisma client
+        run: pnpm db:generate
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Prisma validate
+        run: pnpm db:validate
+
+      - name: Unit tests
+        run: pnpm test

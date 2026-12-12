@@ -1,0 +1,9 @@
+node_modules
+.next
+out
+build
+dist
+coverage
+pnpm-lock.yaml
+docs/reference
+src/generated

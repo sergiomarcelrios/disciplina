@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Git pre-commit hook — scans the staged diff for secrets via gitleaks.
+#
+# Wired up by `package.json`'s `prepare` script, which sets
+# `git config core.hooksPath scripts/git-hooks` on every `pnpm install`.
+# That means contributors get the hook automatically without Husky or any
+# additional tooling.
+#
+# Fails fast + loud when gitleaks is missing — better to block the commit
+# than let a leak through because someone forgot to install the binary.
+set -euo pipefail
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  cat >&2 <<'EOF'
+[pre-commit] gitleaks not found on PATH.
+
+Install it before committing:
+  brew install gitleaks          # macOS
+  apt-get install gitleaks       # Debian/Ubuntu
+  go install github.com/gitleaks/gitleaks/v8@latest
+
+Or skip this one commit with:
+  git commit --no-verify
+EOF
+  exit 1
+fi
+
+# `protect --staged` scans only what's about to be committed (the index) —
+# fast, O(diff) not O(history). `--redact` keeps actual secret values out
+# of stdout so the terminal history doesn't mirror the leak.
+exec gitleaks protect --staged --redact --no-banner -v

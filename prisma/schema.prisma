@@ -1,0 +1,717 @@
+// Disciplina — Prisma schema
+//
+// Source of truth for the data model. Read alongside:
+//   docs/ARCHITECTURE.md §3 (data shapes ported from prototype)
+//   docs/design/decisions.md (D11 time-series tables, D12 explicit M2M, D13 timezone)
+//
+// Conventions:
+//   - All timestamps are `DateTime @db.Timestamptz(6)` (UTC; D13).
+//   - Day-precision keys (`dateKey`, `weekKey`) are `String` "YYYY-MM-DD" derived
+//     in app code via dateKeyFor(ts, user.timezone) — never raw .getDate().
+//   - All user-owned models cascade delete from User.
+//   - Connection URLs live in prisma.config.ts (Prisma 7 requirement).
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 1. User + Profile
+// ────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  emailVerified DateTime? @db.Timestamptz(6)
+  // IANA timezone, e.g. "America/Los_Angeles" (D13). Captured at signup from
+  // Intl.DateTimeFormat().resolvedOptions().timeZone; user can override later.
+  timezone      String   @default("UTC")
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+
+  // 1:1
+  profile               UserProfile?
+  notificationPrefs     NotificationPreferences?
+
+  // 1:M — every user-owned model
+  identities            Identity[]
+  habits                Habit[]
+  habitLogs             HabitLog[]
+  dailyReviews          DailyReview[]
+  weeklyReviews         WeeklyReview[]
+  weeklyEssays          WeeklyEssay[]
+  routines              Routine[]
+  bloodworks            Bloodwork[]
+  protocols             Protocol[]
+  supplementStacks      SupplementStack[]
+  photos                Photo[]
+  focusSessions         FocusSession[]
+  witnesses             Witness[]
+  healthProviders       HealthProvider[]
+  dailyMetrics          DailyMetric[]
+  pushSubscriptions     PushSubscription[]
+  coachConversations    CoachConversation[]
+  patternSynthesis      PatternSynthesis?
+  llmCalls              LlmCall[]
+  auditEvents           AuditEvent[]
+  deleteTokens          DeleteToken[]
+  // Reverse: this user as someone else's witness counterpart (real-witness mode, P11e)
+  witnessOf             Witness[] @relation("WitnessConnectedUser")
+  witnessInvitesSent     WitnessInvite[] @relation("WitnessInviteInviter")
+  witnessInvitesAccepted WitnessInvite[] @relation("WitnessInviteAccepter")
+
+  // NextAuth relations
+  accounts Account[]
+  sessions Session[]
+}
+
+model UserProfile {
+  id                  String   @id @default(cuid())
+  userId              String   @unique
+  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name                String?
+  narrative           String?  // 3rd-person paragraph
+  coachingTone        CoachingTone?
+  coachingNote        String?
+  commitmentHorizon   CommitmentHorizon?
+  // Full onboarding transcript: [{ role, text, ts }]
+  conversation        Json?
+
+  startedAt           DateTime? @db.Timestamptz(6)
+  completedAt         DateTime? @db.Timestamptz(6)
+  skipped             Boolean   @default(false)
+  // True for users who predate the onboarding feature; auto-set in import/migration paths.
+  migrated            Boolean   @default(false)
+
+  createdAt           DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @db.Timestamptz(6)
+}
+
+enum CoachingTone {
+  gentle
+  balanced
+  direct
+}
+
+enum CommitmentHorizon {
+  week
+  month
+  year
+  decade
+  unclear
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 2. Identity + Habit (with explicit M2M per D12)
+// ────────────────────────────────────────────────────────────────────────────
+
+model Identity {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name      String
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  habits HabitIdentity[]
+
+  @@index([userId])
+}
+
+model Habit {
+  id                 String     @id @default(cuid())
+  userId             String
+  user               User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  name               String
+  type               HabitType  // boolean | quantitative — matches prototype enum
+  unit               String?    // e.g. "pages", "minutes"; required when type=quantitative
+  target             Int?       // required when type=quantitative
+
+  // Discriminated union; validated in app via Zod. Shape:
+  //   { type: 'daily' }
+  //   { type: 'weekdays' }
+  //   { type: 'custom_days', daysOfWeek: number[] }   // ISO 1=Mon..7=Sun (D6)
+  //   { type: 'times_per_week', timesPerWeek: number }
+  frequency          Json
+
+  why                String     @default("")
+  howToStart         String     @default("")
+  keepGoing          String     @default("")
+  durationMinutes    Int?
+  // "HH:MM" 24h
+  scheduledTime      String?
+  // Per-day override: { "1": "06:30", "5": "07:00" } where key is ISO day-of-week
+  scheduledTimeByDay Json?
+  // Cached Claude-generated session plan (Phase 4)
+  sessionPlan        String?
+
+  pausedAt           DateTime?  @db.Timestamptz(6)
+  createdAt          DateTime   @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime   @updatedAt @db.Timestamptz(6)
+
+  identities HabitIdentity[]
+  logs       HabitLog[]
+  focusSessions FocusSession[] @relation("FocusSessionLinkedHabit")
+  coachConversations CoachConversation[]
+
+  @@index([userId, pausedAt])
+}
+
+enum HabitType {
+  boolean
+  quantitative
+}
+
+// Explicit join model per D12. Carries metadata (isPrimary, createdAt) and
+// composes cleanly with future fields without an awkward implicit table.
+model HabitIdentity {
+  habitId    String
+  habit      Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+  identityId String
+  identity   Identity @relation(fields: [identityId], references: [id], onDelete: Cascade)
+  isPrimary  Boolean  @default(false)
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+
+  @@id([habitId, identityId])
+  @@index([identityId])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 3. HabitLog (with derived dateKey per D13)
+// ────────────────────────────────────────────────────────────────────────────
+
+model HabitLog {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  habitId        String
+  habit          Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+
+  // dateKey is "YYYY-MM-DD" in user's TZ, computed at insert time via
+  // dateKeyFor(ts, user.timezone). NEVER derived from `new Date()` server-side
+  // without timezone awareness. CHECK constraint via raw SQL migration.
+  dateKey        String
+  ts             DateTime @db.Timestamptz(6)
+
+  completed      Boolean
+  // For quantitative habits
+  quantity       Int?
+  // Required when completed=false. Enforced via CHECK in raw migration.
+  frictionReason String?
+
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+
+  @@unique([habitId, dateKey])
+  @@index([userId, dateKey])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 4. Reviews + weekly essay
+// ────────────────────────────────────────────────────────────────────────────
+
+model DailyReview {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dateKey   String
+  ts        DateTime @db.Timestamptz(6)
+
+  didWell   String?
+  fellShort String?
+  tomorrow  String?
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@unique([userId, dateKey])
+  @@index([userId, dateKey])
+}
+
+model WeeklyReview {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  weekKey   String   // ISO Monday "YYYY-MM-DD" per D6
+  ts        DateTime @db.Timestamptz(6)
+
+  // { [question]: answer } — answers keyed by WEEKLY_PROMPTS string
+  answers   Json
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@unique([userId, weekKey])
+  @@index([userId, weekKey])
+}
+
+// Versioned weekly essay (D7-style retention; user can keep prior versions
+// rather than overwriting). Latest version wins for display; archive shows all.
+model WeeklyEssay {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  weekKey   String
+  text      String
+  version   Int      @default(1)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@unique([userId, weekKey, version])
+  @@index([userId, weekKey])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 5. Routine (one per type per user)
+// ────────────────────────────────────────────────────────────────────────────
+
+model Routine {
+  id          String      @id @default(cuid())
+  userId      String
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        RoutineType
+
+  optimizeFor String[]    // from MORNING_GOALS / EVENING_GOALS constants
+
+  // [{ time: 'HH:MM', duration: minutes, action: string, why: string, habitId: string|null }]
+  steps       Json
+
+  createdAt   DateTime    @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime    @updatedAt @db.Timestamptz(6)
+
+  @@unique([userId, type])
+}
+
+enum RoutineType {
+  morning
+  evening
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 6. Bloodwork / Protocol / SupplementStack as time-series (D11)
+// ────────────────────────────────────────────────────────────────────────────
+
+// One row per draw. Users want trendlines over months.
+model Bloodwork {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Day-precision; the day the blood was drawn.
+  drawnAt   DateTime @db.Date
+  // { [biomarkerId]: number | string } — keys constrained to BIOMARKERS via Zod
+  values    Json
+  notes     String   @default("")
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@index([userId, drawnAt(sort: Desc)])
+}
+
+// One row per protocol run. Active = completedAt IS NULL AND archivedAt IS NULL.
+model Protocol {
+  id            String    @id @default(cuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  type          String    // from PROTOCOL_TYPES
+  title         String
+  startedAt     DateTime  @db.Timestamptz(6)
+  completedAt   DateTime? @db.Timestamptz(6)
+  archivedAt    DateTime? @db.Timestamptz(6)
+  durationDays  Int
+
+  // Full prototype shape: principles[], phases[], successSignals[],
+  // supplementAdditions[], situation
+  content       Json
+
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, completedAt, archivedAt])
+}
+
+// One row per stack version. Current = activeTo IS NULL.
+model SupplementStack {
+  id          String    @id @default(cuid())
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  activeFrom  DateTime  @db.Timestamptz(6)
+  activeTo    DateTime? @db.Timestamptz(6)
+
+  goals       String[]  // from STACK_GOALS
+  disclaimer  String
+  // [{ name, dose, timing, purpose, evidence, notes?, bloodworkDriven? }]
+  supplements Json
+
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, activeTo])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 7. Photo (metadata; blob on R2 per D2 secondary)
+// ────────────────────────────────────────────────────────────────────────────
+
+model Photo {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  storageKey    String   @unique  // R2 path: photos/{userId}/{photoId}.jpg
+  thumbnailKey  String?           // R2 path; populated by Inngest job post-upload
+  note          String   @default("")
+  takenAt       DateTime @db.Timestamptz(6)
+  dateKey       String            // for grouping by day in user's TZ
+
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+
+  @@index([userId, dateKey])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 8. Focus sessions
+// ────────────────────────────────────────────────────────────────────────────
+
+model FocusSession {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  practiceId      String   // from FOCUS_PRACTICES constant
+  startedAt       DateTime @db.Timestamptz(6)
+  completedAt     DateTime @db.Timestamptz(6)
+  durationSeconds Int
+
+  // If launched from a habit's "Arrive first" row, link back to it.
+  linkedHabitId   String?
+  linkedHabit     Habit?   @relation("FocusSessionLinkedHabit", fields: [linkedHabitId], references: [id], onDelete: SetNull)
+
+  createdAt       DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, completedAt(sort: Desc)])
+  @@index([linkedHabitId])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 9. Witness + Nudge (mock now; real-witness in P11e)
+// ────────────────────────────────────────────────────────────────────────────
+
+model Witness {
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Mock preset id ('rafa' | 'teo' | 'yuki') XOR a connectedUserId for a real
+  // human witness. CHECK constraint enforces exactly-one via raw SQL migration.
+  presetId          String?
+  connectedUserId   String?
+  connectedUser     User?    @relation("WitnessConnectedUser", fields: [connectedUserId], references: [id], onDelete: SetNull)
+
+  name              String
+  handle            String
+  connectedAt       DateTime @db.Timestamptz(6)
+  lastSeenAt        DateTime @db.Timestamptz(6)
+
+  // Mock-only data: { identities, consistency7d, reviewedToday,
+  // lastWeeklyReviewExists, currentSignal, voicePool }. Null for real witnesses.
+  mock              Json?
+
+  createdAt         DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(6)
+
+  nudges Nudge[]
+
+  @@unique([userId])  // one witness per user (mock or real)
+  @@index([connectedUserId])
+}
+
+model Nudge {
+  id        String         @id @default(cuid())
+  witnessId String
+  witness   Witness        @relation(fields: [witnessId], references: [id], onDelete: Cascade)
+
+  direction NudgeDirection
+  text      String
+  ts        DateTime       @db.Timestamptz(6)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([witnessId, ts(sort: Desc)])
+}
+
+enum NudgeDirection {
+  to_them
+  from_them
+}
+
+// P11e.1 — single-use time-bounded invite rows so one user can generate a
+// tokenized link that the recipient redeems after signing in. Accepting
+// populates acceptedAt + accepterUserId AND creates the mutual Witness
+// pair in the same transaction.
+model WitnessInvite {
+  id              String    @id @default(cuid())
+  token           String    @unique
+  inviterUserId   String
+  inviter         User      @relation("WitnessInviteInviter", fields: [inviterUserId], references: [id], onDelete: Cascade)
+  accepterUserId  String?
+  accepter        User?     @relation("WitnessInviteAccepter", fields: [accepterUserId], references: [id], onDelete: SetNull)
+  expiresAt       DateTime  @db.Timestamptz(6)
+  acceptedAt      DateTime? @db.Timestamptz(6)
+  revokedAt       DateTime? @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+
+  @@index([inviterUserId])
+  @@index([expiresAt])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 10. Health (provider connections + daily metrics with provenance)
+// ────────────────────────────────────────────────────────────────────────────
+
+model HealthProvider {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  providerId  String   // 'oura' | 'whoop' | 'apple'
+  connected   Boolean  @default(true)
+  connectedAt DateTime @db.Timestamptz(6)
+  lastSyncAt  DateTime @db.Timestamptz(6)
+  handle      String   @default("")
+
+  // OAuth tokens encrypted at rest (Phase 11b/c). Null for mock providers.
+  accessTokenEncrypted  String?
+  refreshTokenEncrypted String?
+  tokenExpiresAt        DateTime? @db.Timestamptz(6)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@unique([userId, providerId])
+}
+
+model DailyMetric {
+  id      String   @id @default(cuid())
+  userId  String
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dateKey String
+
+  // Flattened metric fields + a `sources` sub-object tracking which provider
+  // emitted each metric on that date. Shape:
+  //   { sleepHours?, sleepScore?, hrv?, rhr?, recoveryScore?, strain?,
+  //     readiness?, steps?, sources: { sleepHours: 'oura', hrv: 'whoop', ... } }
+  metrics Json
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@unique([userId, dateKey])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 11. Push notifications
+// ────────────────────────────────────────────────────────────────────────────
+
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  endpoint  String   @unique
+  // { p256dh, auth } from PushSubscription.toJSON().keys
+  keys      Json
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+}
+
+model NotificationPreferences {
+  id              String  @id @default(cuid())
+  userId          String  @unique
+  user            User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  enabled         Boolean @default(true)
+  // "HH:MM" 24h, in user's TZ. Null = no quiet hours.
+  quietHoursStart String?
+  quietHoursEnd   String?
+  // Habit IDs the user has explicitly opted out of reminders for.
+  perHabitOptOut  String[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 12. Coach conversations (D7 — persisted server-side, 90d detail retention)
+// ────────────────────────────────────────────────────────────────────────────
+
+model CoachConversation {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // If the conversation was opened scoped to a specific habit.
+  focusHabitId  String?
+  focusHabit    Habit?   @relation(fields: [focusHabitId], references: [id], onDelete: SetNull)
+  title         String?
+  // Rolling Claude-generated summary of pre-90d messages (per D7).
+  summary       String?
+
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  lastMessageAt DateTime @db.Timestamptz(6)
+
+  messages CoachMessage[]
+
+  @@index([userId, lastMessageAt(sort: Desc)])
+  @@index([focusHabitId])
+}
+
+model CoachMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+  conversation   CoachConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  role           CoachRole
+  content        String
+  ts             DateTime @db.Timestamptz(6)
+
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([conversationId, ts])
+}
+
+enum CoachRole {
+  user
+  assistant
+}
+
+// Pattern synthesis reads the user's most recent weekly reviews (gated to
+// ≥ 3) and surfaces themes/tensions/openings via a `synthesize_patterns`
+// tool call. Single row per user (@unique userId) — regeneration upserts,
+// overwriting the prior snapshot. We don't version like WeeklyEssay
+// because the input window slides forward continuously; a prior snapshot
+// rapidly becomes stale rather than adding archival value.
+model PatternSynthesis {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  themes          String[]
+  tensions        String[]
+  openings        String[]
+  // How many weekly reviews were in the window Claude synthesized from.
+  // Surfaced in the UI (e.g. "read across 5 weeks").
+  sourceWeekCount Int
+
+  generatedAt     DateTime @db.Timestamptz(6)
+  createdAt       DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(6)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 13. Cost tracking + audit (per docs/design/decisions.md secondary)
+// ────────────────────────────────────────────────────────────────────────────
+
+model LlmCall {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  route         String   // e.g. 'coach', 'session-plan', 'weekly-essay'
+  model         String   // resolved model id at call time
+  inputTokens   Int
+  outputTokens  Int
+  cachedTokens  Int      @default(0)
+  durationMs    Int
+  status        String   // 'ok' | 'error' | 'rate_limited' | 'timeout'
+  errorMessage  String?
+
+  ts            DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, ts(sort: Desc)])
+  @@index([route, ts(sort: Desc)])
+}
+
+model AuditEvent {
+  id     String   @id @default(cuid())
+  userId String?
+  user   User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  // 'signin' | 'account_delete' | 'witness_connect' | 'witness_disconnect' |
+  // 'export' | 'data_import' | 'preference_change' | ...
+  kind   String
+  meta   Json?
+
+  ts     DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, ts(sort: Desc)])
+  @@index([kind, ts(sort: Desc)])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 14. Account deletion confirmation tokens
+// ────────────────────────────────────────────────────────────────────────────
+
+model DeleteToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  token     String   @unique
+  expiresAt DateTime @db.Timestamptz(6)
+  usedAt    DateTime? @db.Timestamptz(6)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId])
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 15. NextAuth tables (Auth.js v5 + @auth/prisma-adapter)
+// ────────────────────────────────────────────────────────────────────────────
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime @db.Timestamptz(6)
+
+  @@unique([identifier, token])
+}

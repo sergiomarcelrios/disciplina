@@ -1,0 +1,36 @@
+# Gitleaks config — pre-commit + CI secret scanning.
+#
+# We extend the upstream default ruleset (`extend.useDefault = true`) rather
+# than re-declaring rules, so security fixes from the gitleaks maintainers
+# land automatically when we bump the binary. This file only adds allowlists
+# for known-safe placeholders that would otherwise trip the defaults.
+#
+# Sources consulted when adding an allowlist:
+#   - A specific CI placeholder intentionally committed (never a real secret)
+#   - A generated file that gitleaks should not scan
+#
+# If gitleaks flags something you think is safe, PREFER adding a narrow
+# regex to the `[allowlist]` table over disabling a rule. Allowlist entries
+# are auditable; rule-disables are sweeping.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Files + patterns known to be safe CI/test placeholders."
+
+# The generated Prisma client is gitignored but copied into CI workspace —
+# scanning it is expensive and meaningless (all derived code).
+paths = [
+  '''src/generated/''',
+  '''node_modules/''',
+  '''\.next/''',
+  '''pnpm-lock\.yaml''',
+]
+
+# CI env placeholders in .github/workflows/ci.yml. These are not secrets —
+# the whole point is that CI does not hit a real DB / API.
+regexes = [
+  '''ci-ci-ci-ci-ci-ci-ci-ci-ci-ci-ci-ci''',  # NEXTAUTH_SECRET placeholder
+  '''ci-placeholder''',                        # RESEND/ANTHROPIC placeholders
+]
